@@ -334,3 +334,38 @@ $CLI = "/Applications/Arduino IDE.app/Contents/Resources/app/lib/backend/resourc
 - **Upload fails** with "Lost device" or "No DFU capable USB device": close
   the Serial Monitor, double-tap reset on the board, then upload again.
 - **Check a tool is native:** `file <binary>` should say `arm64`.
+
+## Licensing
+
+`arduino-native` and these notes are MIT, per `LICENSE`. That covers this
+repository, which is one script and one document and contains no third-party
+code at all.
+
+**The tools it installs are a different matter, and their licenses are not
+MIT.** The script downloads and builds them on the machine it runs on, so what
+you end up with carries the terms of each project, not the terms of this one.
+Checked against each project's own license file on 2026-11-28:
+
+| Built or installed | License |
+|---|---|
+| `arduino/arduinoOTA` | GPL-3.0 |
+| `arduino/rp2040tools` (`rp2040load`) | MPL-2.0 |
+| `raspberrypi/pico-sdk` (`pioasm`) | BSD-3-Clause |
+| `earlephilhower/mklittlefs` | MIT |
+| `igrr/mkspiffs` | MIT |
+| `espressif/esptool` | GPL-2.0 |
+| `imgtool` (MCUboot) | Apache-2.0 |
+| Arm GNU Toolchain, Homebrew `avr-gcc`, `avr-binutils`, `avrdude`, `open-ocd` | GPL family, per component; the GCC runtime library carries its own exception |
+| SEGGER J-Link | **proprietary** - SEGGER's terms of use, which the download accepts on your behalf |
+
+Two consequences worth stating plainly rather than leaving to be discovered:
+
+- **A GPL tool in your build path does not make your sketch GPL.** Compiling
+  with GCC has never done that, which is what the GCC runtime library
+  exception exists for. Redistributing the toolchain binaries is the act that
+  carries obligations, and this script does not redistribute anything - it
+  fetches from each project's own servers.
+- **J-Link is the one that is not open at all.** `-path` on a platform that
+  names `jlink` will download it and thereby accept SEGGER's terms. If that is
+  not acceptable, do not run the script against a platform that uses J-Link;
+  nothing else here touches it.
