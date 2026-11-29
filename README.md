@@ -1,4 +1,4 @@
-# Native Apple Silicon Arduino toolchain (no Rosetta)
+# Native Apple Silicon Arduino toolchain without using/needing Rosetta
 
 Set up 2026-11-25. Rosetta is **not installed** on this Mac, so any Intel-only
 tool fails with `bad CPU type in executable`. If a build succeeds, everything
