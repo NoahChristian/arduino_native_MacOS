@@ -6,7 +6,16 @@ it ran was native arm64.
 
 ## The script: `arduino-native`
 
-Location: `~/.local/bin/arduino-native` (on `PATH`)
+Location: `~/arduino-native/arduino-native`, in this repo, which is on
+`PATH` through a line in `~/.zshrc`:
+
+```sh
+export PATH="$HOME/arduino-native:$PATH"
+```
+
+These notes are this repo's `README.md` (they used to live at
+`~/ArduinoSketches/arduino-native-toolchain.md`). The repo is
+`NoahChristian/arduino-native` on GitHub, private.
 
 ```sh
 arduino-native -path ~/Library/Arduino15/packages/arduino/hardware/renesas_uno/1.6.0
