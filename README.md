@@ -15,7 +15,8 @@ export PATH="$HOME/arduino-native:$PATH"
 
 These notes are this repo's `README.md` (they used to live at
 `~/ArduinoSketches/arduino-native-toolchain.md`). The repo is
-`NoahChristian/arduino-native` on GitHub, private.
+`NoahChristian/arduino_native_MacOS` on GitHub, private. The local checkout
+directory keeps its own name, which is what the `PATH` line above points at.
 
 ```sh
 arduino-native -path ~/Library/Arduino15/packages/arduino/hardware/renesas_uno/1.6.0
@@ -70,6 +71,32 @@ option available:
    the newest arm64 build in the package index), which take the stock upload
    commands, including `-Q`.
 
+### What it verifies before running anything
+
+Every tool here ends up in a compile or upload command, so each input is checked
+rather than trusted for having arrived over TLS:
+
+- **Downloads are checksummed.** The package index publishes a `checksum` beside
+  every `url`, and that value is now checked after the download. The Arm GNU
+  Toolchain is checked against `ARM_GNU_SHA256`, pinned in the script from Arm's
+  published `.sha256asc`; reading that file at run time instead would only prove
+  the archive matches whatever the same host serves today. J-Link was already
+  checked against Homebrew's cask value. An index entry with no readable SHA-256
+  stops the run instead of downloading unverified.
+- **Archives can't escape their unpack directory.** `tarfile`'s default was
+  `fully_trusted` before Python 3.14, which lets a member path or symlink target
+  land anywhere writable, so extraction goes through the `data` filter where it
+  exists and an explicit member check where it doesn't. (`zipfile` sanitizes
+  member paths itself.)
+- **Build inputs are pinned.** `PINS` names the exact commit or tag for
+  `arduino/arduinoOTA`, `arduino/rp2040tools` and `raspberrypi/pico-sdk`, fetched
+  one commit deep. They were the default-branch tips on 2026-11-28, and pico-sdk's
+  is also tag `2.3.1`. Previously these were unpinned `--depth 1` clones, so each
+  run built whatever the default branch had moved to. The `mklittlefs` and
+  `mkspiffs` builds were already pinned by ref.
+
+Bump a pin deliberately, and rerun the verified builds after you do.
+
 ### Rebuilt in place
 
 Three tools are rebuilt natively *inside the folder Arduino installed* instead
@@ -117,7 +144,7 @@ installed tool versions.
 - **Venvs can't move.** pip writes absolute paths into script shebangs, so the
   in-place esptool wrapper runs `venv/bin/python3 -m esptool`.
 - **Uploads need more than the tool-path override.** For compiles, arduino-cli
-  honours `runtime.tools.<tool>.path` from `platform.local.txt`. For uploads
+  honors `runtime.tools.<tool>.path` from `platform.local.txt`. For uploads
   and debugging it applies the installed tools' paths *after*
   `platform.local.txt`, so the Intel `dfu-util` still ran. The script therefore
   also writes every `platform.txt` line that names a replaced tool (such as
