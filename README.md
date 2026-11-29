@@ -13,6 +13,20 @@ Location: `~/arduino-native/arduino-native`, in this repo, which is on
 export PATH="$HOME/arduino-native:$PATH"
 ```
 
+**That line covers zsh only.** PowerShell does not read `~/.zshrc`, and unlike
+zsh it does not search the current directory, so in a PowerShell session the
+command is not found at all - from inside the checkout it reports that
+`arduino-native` "was not found, but does exist in the current location". Add
+the equivalent to the PowerShell profile (`$PROFILE`):
+
+```powershell
+$env:PATH = "$HOME/arduino-native:" + $env:PATH
+```
+
+Until that is in place, run it as `./arduino-native` from the checkout. Note
+also that after editing either startup file, an already-open shell still has
+the old `PATH`: `source ~/.zshrc` or `. $PROFILE` first, or open a new one.
+
 These notes are this repo's `README.md` (they used to live at
 `~/ArduinoSketches/arduino-native-toolchain.md`). The repo is
 `NoahChristian/arduino_native_MacOS` on GitHub, private. The local checkout
@@ -45,6 +59,20 @@ To set up every installed platform:
 cd ~/Library/Arduino15/packages
 for p in */hardware/*/*/; do printf "%-45s %s\n" "$p" "$(arduino-native -path $p 2>/dev/null)"; done
 ```
+
+In PowerShell:
+
+```powershell
+Set-Location "$HOME/Library/Arduino15/packages"
+Get-ChildItem -Path */hardware/*/* -Directory | ForEach-Object {
+  "{0,-45} {1}" -f (Resolve-Path -Relative $_.FullName), (arduino-native -path $_.FullName 2>$null)
+}
+```
+
+Both forms discard stderr, which is where the notes go, so the sweep prints one
+status per platform and nothing about what it did. **Drop the `2>/dev/null` or
+`2>$null` when you want to see the work**, including which pinned ref each
+source build used.
 
 ### How it decides
 
@@ -93,9 +121,52 @@ rather than trusted for having arrived over TLS:
   one commit deep. They were the default-branch tips on 2026-11-28, and pico-sdk's
   is also tag `2.3.1`. Previously these were unpinned `--depth 1` clones, so each
   run built whatever the default branch had moved to. The `mklittlefs` and
-  `mkspiffs` builds were already pinned by ref.
+  `mkspiffs` builds were already pinned, but not by a constant here: their ref
+  is read out of the Intel binary being replaced, so those two follow whatever
+  Arduino installed rather than anything this repo chooses.
 
 Bump a pin deliberately, and rerun the verified builds after you do.
+
+**Exercised 2026-11-28**, because a check nobody has watched run is not a check.
+`native-tools/rp2040tools` and `native-tools/arduinoOTA` were deleted and the
+all-platforms sweep above was run with stderr left alone, which forced all three
+pinned source builds. To repeat it:
+
+```sh
+rm -rf ~/Library/Arduino15/native-tools/rp2040tools ~/Library/Arduino15/native-tools/arduinoOTA
+```
+
+```powershell
+Remove-Item -Recurse -Force "$HOME/Library/Arduino15/native-tools/rp2040tools", "$HOME/Library/Arduino15/native-tools/arduinoOTA"
+```
+
+Then the sweep, which prints:
+
+```
+arduino-native: building arduino/arduinoOTA c0c25dc4496f3267c809a8345867428e158b91a5
+arduino-native: building arduino/rp2040tools 6be2a0846e456b8837c636a01dbbd2451953df5f
+arduino-native: building pioasm from pico-sdk 2.3.1
+```
+
+Ten platforms swept, every one reporting `already set` once the rebuilt folders
+were back. Fetching one commit deep by bare SHA-1 and by tag both work against
+GitHub, so `pinned_clone` replaces the old `git clone --depth 1` with no loss.
+
+**Use the sweep for this, not one platform.** A tool is only touched by a
+platform that references it, and the first attempt deleted `rp2040tools` and
+then ran `-path .../renesas_uno/1.6.0`, which names neither it nor `arduinoOTA`.
+It printed `already set` and looked like a pass while reaching none of the code
+under test. `arduinoOTA` comes in through the avr core's network upload and
+`rp2040tools` through the RP2040 and Zephyr upload flows.
+
+The checksum path was exercised separately, against the real Arm GNU Toolchain
+archive: the pinned digest matched, a deliberately wrong digest was refused with
+nothing unpacked, and both extraction branches - the `data` filter and the
+member check for older Python - were tested in each direction, extracting a
+clean archive and refusing a member that escapes the unpack directory. **No
+download has run on this Mac since the checks went in**, because every
+index-sourced tool was already native, so that path is proved by test rather
+than by use here.
 
 ### Rebuilt in place
 
@@ -194,6 +265,9 @@ installed tool versions.
   bundle's code seal for that one file. The IDE still launches fine (tested), and
   re-signing is deliberately avoided because it would strip Electron's
   entitlements. IDE updates restore the original; rerun `arduino-native -ide`.
+  `/usr/bin/trash` ships with macOS 15 and later, and `-ide` stops with that
+  message on anything older rather than writing a wrapper around a missing
+  program.
 
 ## Verified builds
 
@@ -246,6 +320,15 @@ The IDE's bundled arduino-cli is native arm64:
 CLI="/Applications/Arduino IDE.app/Contents/Resources/app/lib/backend/resources/arduino-cli"
 "$CLI" board list
 "$CLI" compile -b arduino:renesas_portenta:portenta_c33 -u -p /dev/cu.usbmodem101 ~/Documents/Arduino/nicla_env
+```
+
+In PowerShell. The path holds a space, so it needs the call operator `&` -
+without it PowerShell reads the string as a value to echo and runs nothing:
+
+```powershell
+$CLI = "/Applications/Arduino IDE.app/Contents/Resources/app/lib/backend/resources/arduino-cli"
+& $CLI board list
+& $CLI compile -b arduino:renesas_portenta:portenta_c33 -u -p /dev/cu.usbmodem101 "$HOME/Documents/Arduino/nicla_env"
 ```
 
 - **Upload fails** with "Lost device" or "No DFU capable USB device": close
