@@ -16,6 +16,7 @@ Overrides go in a managed block of the platform's platform.local.txt.
 Prints "set" if anything changed, "already set" otherwise. Notes go to stderr.
 """
 import glob
+import hashlib
 import json
 import os
 import platform
@@ -31,6 +32,18 @@ import zipfile
 ARM_GNU_VERSION = "15.3.rel2"
 ARM_GNU_URL = ("https://gitlab.arm.com/api/v4/projects/tooling%2Fgnu-toolchains-for-arm/packages/"
                f"generic/gnu-toolchain/{ARM_GNU_VERSION}/arm-gnu-toolchain-{ARM_GNU_VERSION}-darwin-arm64-arm-none-eabi.tar.xz")
+# Arm's published value for that file, read from <url>.sha256asc on 2026-11-28 and pinned
+# here. Fetching it at run time instead would only prove the archive matches whatever the
+# same host serves now, so it would not notice the artifact being replaced.
+ARM_GNU_SHA256 = "f011e4832046155f06408dda6b252b21b139a8159c8529802227371f06656c60"
+# Build inputs, pinned. An unpinned --depth 1 clone builds whatever the default branch has
+# moved to, and the result is wired into the compile and upload path. These are the
+# default-branch tips as of 2026-11-28; pico-sdk's tip is also tag 2.3.1.
+PINS = {
+    "arduino/arduinoOTA": "c0c25dc4496f3267c809a8345867428e158b91a5",
+    "arduino/rp2040tools": "6be2a0846e456b8837c636a01dbbd2451953df5f",
+    "raspberrypi/pico-sdk": "2.3.1",
+}
 INDEX_HOST = "arm64-apple-darwin"
 BEGIN = "# >>> arduino-native (managed, do not edit) >>>"
 END = "# <<< arduino-native <<<"
@@ -89,19 +102,67 @@ def tool_status(path):
 
 # --- downloads ---------------------------------------------------------------
 
-def fetch_and_extract(url, dest):
-    """Download an archive and unpack it into dest, stripping a single top-level dir."""
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def expected_sha256(checksum, what):
+    """Pull the hex digest out of a package-index checksum field ("SHA-256:<hex>")."""
+    if not checksum:
+        die(f"{what}: the package index entry carries no checksum, so the download "
+            f"cannot be verified. Add the digest to the call site or fix the index.")
+    algo, _, hexdigest = checksum.partition(":")
+    if algo.strip().upper() != "SHA-256" or not hexdigest.strip():
+        die(f"{what}: unsupported checksum field {checksum!r}. Only SHA-256 is "
+            f"checked here, and skipping an unreadable one would pass it unverified.")
+    return hexdigest.strip().lower()
+
+
+def extract_tar(t, out):
+    """Unpack a tar without letting a member write outside out.
+
+    tarfile's own default was 'fully_trusted' before Python 3.14, which lets a member
+    path or a link target land anywhere the user can write.
+    """
+    if hasattr(tarfile, "data_filter"):
+        t.extractall(out, filter="data")
+        return
+    base = os.path.realpath(out)
+    for m in t.getmembers():
+        target = os.path.realpath(os.path.join(out, m.name))
+        if target != base and not target.startswith(base + os.sep):
+            die(f"archive member escapes the unpack directory: {m.name}")
+        if m.issym() or m.islnk():
+            link = os.path.realpath(os.path.join(os.path.dirname(target), m.linkname))
+            if not link.startswith(base + os.sep):
+                die(f"archive link leaves the unpack directory: {m.name} -> {m.linkname}")
+    t.extractall(out)
+
+
+def fetch_and_extract(url, dest, sha256):
+    """Download an archive, verify it, unpack it into dest, stripping a single top-level dir.
+
+    sha256 is positional so no call site can reach the network without one.
+    """
     note(f"downloading {url}")
     with tempfile.TemporaryDirectory() as tmp:
         archive = os.path.join(tmp, os.path.basename(url.split("?")[0]))
         subprocess.run(["curl", "-fsSL", "-o", archive, url], check=True)
+        got = sha256_file(archive)
+        if got != sha256:
+            die(f"checksum mismatch for {url}\n  expected {sha256}\n  got      {got}")
         out = os.path.join(tmp, "out")
         if archive.endswith(".zip"):
             with zipfile.ZipFile(archive) as z:
+                # zipfile sanitizes member paths itself; tarfile does not
                 z.extractall(out)
         else:
             with tarfile.open(archive) as t:
-                t.extractall(out)
+                extract_tar(t, out)
         entries = os.listdir(out)
         root = os.path.join(out, entries[0]) if len(entries) == 1 and os.path.isdir(os.path.join(out, entries[0])) else out
         os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -130,7 +191,7 @@ def native_root(packages):
 def sub_arm_gcc(tools_root, version=None):
     dest = os.path.join(native_root(tools_root), f"arm-gnu-{ARM_GNU_VERSION}")
     if tool_status(dest) != "native":
-        fetch_and_extract(ARM_GNU_URL, dest)
+        fetch_and_extract(ARM_GNU_URL, dest, ARM_GNU_SHA256)
     return dest
 
 
@@ -174,12 +235,23 @@ def sub_imgtool(tools_root, version=None):
     return dest
 
 
+def pinned_clone(repo, dest):
+    """Fetch exactly the one commit or tag PINS names for repo."""
+    ref = PINS[repo]
+    subprocess.run(["git", "init", "-q", dest], check=True)
+    subprocess.run(["git", "-C", dest, "remote", "add", "origin",
+                    f"https://github.com/{repo}"], check=True)
+    subprocess.run(["git", "-C", dest, "fetch", "-q", "--depth", "1", "origin", ref], check=True)
+    subprocess.run(["git", "-C", dest, "checkout", "-q", "FETCH_HEAD"], check=True)
+    return ref
+
+
 def go_build(repo, out):
-    """Clone a Go repo and build it natively to out."""
+    """Clone a Go repo at its pinned ref and build it natively to out."""
     go = os.path.join(brew_prefix("go"), "bin", "go")
     with tempfile.TemporaryDirectory() as tmp:
-        note(f"building {repo}")
-        subprocess.run(["git", "clone", "-q", "--depth", "1", f"https://github.com/{repo}", tmp + "/src"], check=True)
+        note(f"building {repo} {PINS[repo]}")
+        pinned_clone(repo, tmp + "/src")
         env = dict(os.environ, GOPATH=tmp + "/gopath", GOCACHE=tmp + "/gocache", GOFLAGS="-modcacherw")
         os.makedirs(os.path.dirname(out), exist_ok=True)
         subprocess.run([go, "build", "-o", out, "."], cwd=tmp + "/src", env=env, check=True, stdout=sys.stderr)
@@ -210,8 +282,8 @@ def sub_rp2040tools(tools_root, version=None):
     os.chmod(os.path.join(dest, "elf2uf2"), 0o755)
     cmake = os.path.join(brew_prefix("cmake"), "bin", "cmake")
     with tempfile.TemporaryDirectory() as tmp:
-        note("building pioasm")
-        subprocess.run(["git", "clone", "-q", "--depth", "1", "https://github.com/raspberrypi/pico-sdk", tmp + "/sdk"], check=True)
+        note(f"building pioasm from pico-sdk {PINS['raspberrypi/pico-sdk']}")
+        pinned_clone("raspberrypi/pico-sdk", tmp + "/sdk")
         ver = ".".join(re.findall(r"set\(PICO_SDK_VERSION_(?:MAJOR|MINOR|REVISION) (\d+)\)",
                                   open(tmp + "/sdk/pico_sdk_version.cmake").read()))
         subprocess.run([cmake, "-S", tmp + "/sdk/tools/pioasm", "-B", tmp + "/build", "-DCMAKE_BUILD_TYPE=Release",
@@ -345,7 +417,10 @@ SUBSTITUTES = {
 # --- package index -----------------------------------------------------------
 
 def load_indexes(arduino15):
-    tools = {}  # (packager, name) -> [(version, url)] arm64 builds, index order (newest first)
+    # (packager, name) -> [(version, url, checksum)] arm64 builds, index order (newest first).
+    # The index publishes a checksum beside every url; it is carried here so the download
+    # can be verified rather than trusted because it arrived over TLS.
+    tools = {}
     for f in glob.glob(os.path.join(arduino15, "package*index*.json")):
         try:
             idx = json.load(open(f))
@@ -355,7 +430,8 @@ def load_indexes(arduino15):
             for t in p.get("tools") or []:
                 for s in t.get("systems") or []:
                     if s.get("host") == INDEX_HOST:
-                        tools.setdefault((p["name"], t["name"]), []).append((t["version"], s["url"]))
+                        tools.setdefault((p["name"], t["name"]), []).append(
+                            (t["version"], s["url"], s.get("checksum")))
     return tools
 
 
@@ -514,7 +590,7 @@ def main(argv):
             continue
 
         builds = index.get((owner, name), [])
-        exact = [u for v, u in builds if v == version]
+        exact = [(u, c) for v, u, c in builds if v == version]
         if name in IN_PLACE and version:
             tool_dir = tool_dir or os.path.join(packages, owner, "tools", name, version)
             rebuild_in_place(tool_dir, name, version)
@@ -525,7 +601,8 @@ def main(argv):
             # Arduino ships this exact version for arm64: install it where the IDE expects it
             if os.path.isdir(tool_dir):
                 shutil.rmtree(tool_dir)
-            fetch_and_extract(exact[0], tool_dir)
+            fetch_and_extract(exact[0][0], tool_dir,
+                              expected_sha256(exact[0][1], f"{key} {version}"))
             note(f"{key}: installed native {name} {version}")
             changed = True
             continue
@@ -536,10 +613,10 @@ def main(argv):
             note(f"{key}: {status} -> {path}")
             continue
         if builds:
-            v, url = builds[0]
+            v, url, checksum = builds[0]
             path = os.path.join(packages, owner, "tools", name, v)
             if tool_status(path) != "native":
-                fetch_and_extract(url, path)
+                fetch_and_extract(url, path, expected_sha256(checksum, f"{key} {v}"))
                 changed = True
             desired[f"runtime.tools.{key}.path"] = path
             note(f"{key}: {status} -> Arduino native {name} {v}")
