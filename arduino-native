@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""Point an Arduino platform at native Apple Silicon tools (no Rosetta).
+
+usage: arduino-native -path <platform dir>
+       e.g. arduino-native -path ~/Library/Arduino15/packages/arduino/hardware/renesas_uno/1.6.0
+       arduino-native -ide [<Arduino IDE.app>]   (rerun after IDE updates)
+
+For every tool the platform references, checks whether the installed binary is
+native arm64. Missing or x86-only tools are replaced, in order of preference, by:
+  1. the same version from the Arduino package index, if it has an arm64 build
+     (installed in place, no override needed)
+  2. a known native substitute (Arm GNU toolchain, Homebrew, pip, built from source)
+  3. any arm64 version of that tool from the package index
+Overrides go in a managed block of the platform's platform.local.txt.
+
+Prints "set" if anything changed, "already set" otherwise. Notes go to stderr.
+"""
+import glob
+import json
+import os
+import platform
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+
+ARM_GNU_VERSION = "15.3.rel2"
+ARM_GNU_URL = ("https://gitlab.arm.com/api/v4/projects/tooling%2Fgnu-toolchains-for-arm/packages/"
+               f"generic/gnu-toolchain/{ARM_GNU_VERSION}/arm-gnu-toolchain-{ARM_GNU_VERSION}-darwin-arm64-arm-none-eabi.tar.xz")
+INDEX_HOST = "arm64-apple-darwin"
+BEGIN = "# >>> arduino-native (managed, do not edit) >>>"
+END = "# <<< arduino-native <<<"
+# GCC 14+ turns legacy-C diagnostics (e.g. tinyusb's return-mismatch) into errors
+PERMISSIVE = "-fpermissive"
+
+
+def note(msg):
+    print(f"arduino-native: {msg}", file=sys.stderr)
+
+
+def die(msg):
+    note(msg)
+    sys.exit(1)
+
+
+# --- Mach-O inspection -------------------------------------------------------
+
+CPU_ARM64, CPU_X86_64, CPU_I386 = 0x0100000C, 0x01000007, 0x7
+
+
+def macho_archs(path):
+    """Set of CPU types in a Mach-O file, or None if it isn't one."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8)
+            if len(head) < 8:
+                return None
+            magic = head[:4]
+            if magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
+                return {struct.unpack("<I", head[4:8])[0]}
+            if magic == b"\xca\xfe\xba\xbe":  # fat (big-endian); Java classes share this magic
+                n = struct.unpack(">I", head[4:8])[0]
+                if not 0 < n < 20:
+                    return None
+                return {struct.unpack(">I", f.read(20)[:4])[0] for _ in range(n)}
+    except OSError:
+        pass
+    return None
+
+
+def tool_status(path):
+    """'native', 'x86' or 'missing' for an installed tool directory."""
+    if not path or not os.path.isdir(path):
+        return "missing"
+    candidates = []
+    for d in [path, os.path.join(path, "bin")] + glob.glob(os.path.join(path, "*", "bin")):
+        if os.path.isdir(d):
+            candidates += [os.path.join(d, f) for f in os.listdir(d)]
+    archs = [a for a in (macho_archs(c) for c in candidates if os.path.isfile(c) and os.access(c, os.X_OK)) if a]
+    if not archs:
+        # scripts only, or nothing runnable: treat as native if anything is there at all
+        return "native" if candidates else "missing"
+    return "native" if all(CPU_ARM64 in a for a in archs) else "x86"
+
+
+# --- downloads ---------------------------------------------------------------
+
+def fetch_and_extract(url, dest):
+    """Download an archive and unpack it into dest, stripping a single top-level dir."""
+    note(f"downloading {url}")
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = os.path.join(tmp, os.path.basename(url.split("?")[0]))
+        subprocess.run(["curl", "-fsSL", "-o", archive, url], check=True)
+        out = os.path.join(tmp, "out")
+        if archive.endswith(".zip"):
+            with zipfile.ZipFile(archive) as z:
+                z.extractall(out)
+        else:
+            with tarfile.open(archive) as t:
+                t.extractall(out)
+        entries = os.listdir(out)
+        root = os.path.join(out, entries[0]) if len(entries) == 1 and os.path.isdir(os.path.join(out, entries[0])) else out
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.move(root, dest)
+
+
+def brew_prefix(formula, install_name=None):
+    brew = shutil.which("brew") or "/opt/homebrew/bin/brew"
+    if not os.path.exists(brew):
+        die(f"Homebrew is needed for {formula}")
+    r = subprocess.run([brew, "--prefix", "--installed", formula], capture_output=True, text=True)
+    if r.returncode != 0:
+        note(f"brew install {install_name or formula}")
+        subprocess.run([brew, "install", install_name or formula], check=True, stdout=sys.stderr)
+        r = subprocess.run([brew, "--prefix", "--installed", formula], capture_output=True, text=True, check=True)
+    return r.stdout.strip()
+
+
+# --- native substitutes ------------------------------------------------------
+
+def native_root(packages):
+    # kept outside packages/*/tools so arduino-cli doesn't mistake them for tool versions
+    return os.path.join(os.path.dirname(packages), "native-tools")
+
+
+def sub_arm_gcc(tools_root, version=None):
+    dest = os.path.join(native_root(tools_root), f"arm-gnu-{ARM_GNU_VERSION}")
+    if tool_status(dest) != "native":
+        fetch_and_extract(ARM_GNU_URL, dest)
+    return dest
+
+
+def sub_avr_gcc(tools_root, version=None):
+    # Homebrew splits gcc and binutils; Arduino recipes want both in one {path}/bin
+    gcc = brew_prefix("avr-gcc@9", "osx-cross/avr/avr-gcc@9")
+    binutils = brew_prefix("avr-binutils", "osx-cross/avr/avr-binutils")
+    dest = os.path.join(native_root(tools_root), "avr-gcc")
+    os.makedirs(os.path.join(dest, "bin"), exist_ok=True)
+    for src in (binutils, gcc):  # gcc last so it wins on any overlap
+        for f in os.listdir(os.path.join(src, "bin")):
+            link = os.path.join(dest, "bin", f)
+            if os.path.lexists(link):
+                os.remove(link)
+            os.symlink(os.path.join(src, "bin", f), link)
+    return dest
+
+
+def sub_avrdude(tools_root, version=None):
+    # platform expects {path}/bin/avrdude and {path}/etc/avrdude.conf, which the Homebrew prefix has
+    # (the keg has no etc/; the config lives in the Homebrew root)
+    keg = brew_prefix("avrdude")
+    return os.path.normpath(os.path.join(keg, "..", ".."))  # lexical: /opt/homebrew
+
+
+def sub_openocd(tools_root, version=None):
+    return brew_prefix("open-ocd")
+
+
+def sub_imgtool(tools_root, version=None):
+    dest = os.path.join(native_root(tools_root), "imgtool")
+    wrapper = os.path.join(dest, "imgtool")
+    if not os.path.exists(wrapper):
+        note("installing imgtool into a venv")
+        subprocess.run(["/usr/bin/python3", "-m", "venv", os.path.join(dest, "venv")], check=True)
+        subprocess.run([os.path.join(dest, "venv", "bin", "pip"), "install", "-q", "imgtool"], check=True, stdout=sys.stderr)
+        with open(wrapper, "w") as f:
+            # Arduino's fork answers `imgtool exit` (a postbuild presence check); upstream doesn't
+            f.write('#!/bin/sh\n[ "$1" = exit ] && exit 0\nexec "$(dirname "$0")/venv/bin/imgtool" "$@"\n')
+        os.chmod(wrapper, 0o755)
+    return dest
+
+
+def go_build(repo, out):
+    """Clone a Go repo and build it natively to out."""
+    go = os.path.join(brew_prefix("go"), "bin", "go")
+    with tempfile.TemporaryDirectory() as tmp:
+        note(f"building {repo}")
+        subprocess.run(["git", "clone", "-q", "--depth", "1", f"https://github.com/{repo}", tmp + "/src"], check=True)
+        env = dict(os.environ, GOPATH=tmp + "/gopath", GOCACHE=tmp + "/gocache", GOFLAGS="-modcacherw")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        subprocess.run([go, "build", "-o", out, "."], cwd=tmp + "/src", env=env, check=True, stdout=sys.stderr)
+
+
+def sub_arduino_ota(tools_root, version=None):
+    dest = os.path.join(native_root(tools_root), "arduinoOTA")
+    if tool_status(dest) != "native":
+        go_build("arduino/arduinoOTA", os.path.join(dest, "bin", "arduinoOTA"))
+    return dest
+
+
+def sub_rp2040tools(tools_root, version=None):
+    # rp2040load expects elf2uf2 and picotool next to itself
+    dest = os.path.join(native_root(tools_root), "rp2040tools")
+    if tool_status(dest) == "native" and os.path.exists(os.path.join(dest, "pioasm")):
+        return dest
+    os.makedirs(dest, exist_ok=True)
+    go_build("arduino/rp2040tools", os.path.join(dest, "rp2040load"))
+    picotool = os.path.join(dest, "picotool")
+    if os.path.lexists(picotool):
+        os.remove(picotool)
+    os.symlink(os.path.join(brew_prefix("picotool"), "bin", "picotool"), picotool)
+    # standalone elf2uf2 left pico-sdk in 2.0; picotool does the same conversion
+    with open(os.path.join(dest, "elf2uf2"), "w") as f:
+        f.write('#!/bin/sh\n[ "$1" = -v ] && shift\n'
+                'exec "$(dirname "$0")/picotool" uf2 convert "$1" "$2" --family rp2040\n')
+    os.chmod(os.path.join(dest, "elf2uf2"), 0o755)
+    cmake = os.path.join(brew_prefix("cmake"), "bin", "cmake")
+    with tempfile.TemporaryDirectory() as tmp:
+        note("building pioasm")
+        subprocess.run(["git", "clone", "-q", "--depth", "1", "https://github.com/raspberrypi/pico-sdk", tmp + "/sdk"], check=True)
+        ver = ".".join(re.findall(r"set\(PICO_SDK_VERSION_(?:MAJOR|MINOR|REVISION) (\d+)\)",
+                                  open(tmp + "/sdk/pico_sdk_version.cmake").read()))
+        subprocess.run([cmake, "-S", tmp + "/sdk/tools/pioasm", "-B", tmp + "/build", "-DCMAKE_BUILD_TYPE=Release",
+                        f"-DPIOASM_VERSION_STRING={ver}"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([cmake, "--build", tmp + "/build", "-j8"], check=True, stdout=subprocess.DEVNULL)
+        shutil.copy(tmp + "/build/pioasm", os.path.join(dest, "pioasm"))
+    return dest
+
+
+# --- in-place native builds --------------------------------------------------
+# Upload plugins (LittleFS/SPIFFS) read runtime.tools.<tool>.path straight from the board
+# properties, where installed tools win over platform.local.txt. So these are rebuilt
+# natively *inside* the tool's own folder instead of being overridden.
+
+def binary_strings(path):
+    if not path or not os.path.isfile(path):
+        return []
+    r = subprocess.run(["strings", "-n", "2", path], capture_output=True, text=True)
+    return r.stdout.splitlines()
+
+
+def make_tool(repo, ref, config_name, cppflags, out):
+    """Build an igrr/earlephilhower-style mk* filesystem tool natively."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "src")
+        note(f"building {repo} {ref} ({config_name} {cppflags})".rstrip())
+        subprocess.run(["git", "clone", "-q", f"https://github.com/{repo}", src], check=True)
+        subprocess.run(["git", "-C", src, "checkout", "-q", ref], check=True)
+        subprocess.run(["git", "-C", src, "submodule", "-q", "update", "--init"], check=True)
+        args = ["make", "-C", src, "-j8", f"BUILD_CONFIG_NAME={config_name}", f"CPPFLAGS={cppflags}",
+                # newer clang warns where these old Makefiles use -Werror
+                "CFLAGS=-Wno-error", "CXXFLAGS=-Wno-error"]
+        if "-arch i386" in open(os.path.join(src, "Makefile")).read():
+            # older Makefiles hard-code a fat i386/x86_64 macOS build
+            args += ["TARGET_CFLAGS=-arch arm64", "TARGET_CXXFLAGS=-arch arm64 -stdlib=libc++",
+                     "TARGET_LDFLAGS=-arch arm64 -stdlib=libc++"]
+        subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        shutil.copy(os.path.join(src, os.path.basename(repo)), out)
+
+
+def mk_fs_tool(repo, default_config, default_flags):
+    def build(dest, version, old):
+        s = binary_strings(old)
+        # the x86 binary records what it was built from: "mklittlefs ver. 4.0.2", "version: 0.2.3-27-gc41e51a"
+        described = next((l.split()[-1] for l in s if re.search(r"(ver\.|version:) \S+$", l)), None) \
+            or next((l for l in s if re.fullmatch(r"\d+\.\d+\.\d+-\d+-g[0-9a-f]{7,}", l)), None)
+        m = re.search(r"-g([0-9a-f]{7,})$", described or "")
+        ref = m.group(1) if m else described or re.match(r"[\d.]+", version or "").group(0)
+        config = next((l for l in s if re.fullmatch(r"-(arduino|generic)[\w-]*", l)), default_config)
+        flags = " ".join(sorted({l for l in s if re.fullmatch(r"-D[A-Z_]+(=\w+)?", l)})) if s else default_flags
+        os.makedirs(dest, exist_ok=True)
+        make_tool(repo, ref, config, flags, os.path.join(dest, os.path.basename(repo)))
+    return build
+
+
+def build_esptool(dest, version, old):
+    # Espressif ships esptool as an x86 PyInstaller binary; pip gives the same version natively
+    ver = version if version and re.match(r"^\d+(\.\d+)*$", version) else None
+    note(f"installing esptool {ver or ''} into a venv")
+    subprocess.run(["/usr/bin/python3", "-m", "venv", os.path.join(dest, "venv")], check=True)
+    subprocess.run([os.path.join(dest, "venv", "bin", "pip"), "install", "-q",
+                    f"esptool=={ver}" if ver else "esptool"], check=True, stdout=sys.stderr)
+    wrapper = os.path.join(dest, "esptool")
+    with open(wrapper, "w") as f:
+        # venvs record absolute paths in script shebangs; `python -m` survives the move into place
+        f.write('#!/bin/sh\nexec "$(dirname "$0")/venv/bin/python3" -m esptool "$@"\n')
+    os.chmod(wrapper, 0o755)
+
+
+IN_PLACE = {
+    # name: (builder, main binary)
+    "esptool_py": (build_esptool, "esptool"),
+    "mklittlefs": (mk_fs_tool("earlephilhower/mklittlefs", "-arduino", ""), "mklittlefs"),
+    "mkspiffs": (mk_fs_tool("igrr/mkspiffs", "-arduino-esp32", "-DSPIFFS_OBJ_META_LEN=4"), "mkspiffs"),
+}
+
+
+def rebuild_in_place(tool_dir, name, version):
+    builder, binary = IN_PLACE[name]
+    old = os.path.join(tool_dir, binary)
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(tool_dir)) as tmp:
+        if os.path.isfile(old):
+            shutil.copy(old, os.path.join(tmp, "old"))  # read config from it before it goes
+        new = os.path.join(tmp, "new")
+        os.makedirs(new)
+        builder(new, version, os.path.join(tmp, "old"))
+        if os.path.isdir(tool_dir):
+            shutil.rmtree(tool_dir)
+        os.rename(new, tool_dir)
+
+
+def sub_jlink(tools_root, version=None):
+    # SEGGER's macOS pkg is universal. Downloading it accepts SEGGER's terms of use (the
+    # user accepted them 2026-11-27); unpacking it here avoids the sudo pkg installer.
+    dest = os.path.join(native_root(tools_root), "jlink")
+    if tool_status(dest) == "native":
+        return dest
+    brew = shutil.which("brew") or "/opt/homebrew/bin/brew"
+    cask = json.loads(subprocess.run([brew, "info", "--cask", "--json=v2", "segger-jlink"],
+                                     capture_output=True, text=True, check=True).stdout)["casks"][0]
+    note(f"downloading SEGGER J-Link {cask['version']} (accepting SEGGER's terms of use)")
+    with tempfile.TemporaryDirectory() as tmp:
+        pkg = os.path.join(tmp, "jlink.pkg")
+        subprocess.run(["curl", "-fsSL", "-o", pkg, "-X", "POST", "-d", "accept_license_agreement=accepted",
+                        "-d", "non_emb_ctr=confirmed", "-d", "submit=Download software", cask["url"]], check=True)
+        sha = subprocess.run(["shasum", "-a", "256", pkg], capture_output=True, text=True, check=True).stdout.split()[0]
+        if sha != cask["sha256"]:
+            die(f"J-Link download checksum mismatch ({sha})")
+        subprocess.run(["pkgutil", "--expand-full", pkg, os.path.join(tmp, "x")], check=True)
+        app = glob.glob(os.path.join(tmp, "x", "*", "Payload", "Applications", "SEGGER", "JLink_V*"))
+        if not app:
+            die("unexpected J-Link package layout")
+        if os.path.isdir(dest):
+            shutil.rmtree(dest)
+        shutil.move(app[0], dest)
+    return dest
+
+
+SUBSTITUTES = {
+    "arm-none-eabi-gcc": sub_arm_gcc,
+    "avr-gcc": sub_avr_gcc,
+    "avrdude": sub_avrdude,
+    "openocd": sub_openocd,
+    "imgtool": sub_imgtool,
+    "arduinoOTA": sub_arduino_ota,
+    "rp2040tools": sub_rp2040tools,
+    "jlink": sub_jlink,
+}
+
+
+# --- package index -----------------------------------------------------------
+
+def load_indexes(arduino15):
+    tools = {}  # (packager, name) -> [(version, url)] arm64 builds, index order (newest first)
+    for f in glob.glob(os.path.join(arduino15, "package*index*.json")):
+        try:
+            idx = json.load(open(f))
+        except (OSError, ValueError):
+            continue
+        for p in idx.get("packages") or []:
+            for t in p.get("tools") or []:
+                for s in t.get("systems") or []:
+                    if s.get("host") == INDEX_HOST:
+                        tools.setdefault((p["name"], t["name"]), []).append((t["version"], s["url"]))
+    return tools
+
+
+# --- platform.local.txt ------------------------------------------------------
+
+def read_props(path):
+    props = {}
+    if os.path.exists(path):
+        for line in open(path):
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                props[k.strip()] = v.rstrip("\n")
+    return props
+
+
+def read_managed(path):
+    props, inside = {}, False
+    if os.path.exists(path):
+        for line in open(path):
+            s = line.rstrip("\n")
+            if s in (BEGIN, END):
+                inside = s == BEGIN
+            elif inside and "=" in s:
+                k, v = s.split("=", 1)
+                props[k] = v
+    return props
+
+
+def write_local(path, desired):
+    keep = []
+    if os.path.exists(path):
+        inside = False
+        for line in open(path):
+            s = line.rstrip("\n")
+            if s == BEGIN:
+                inside = True
+            elif s == END:
+                inside = False
+            elif not inside and not ("=" in s and s.split("=", 1)[0].strip() in desired):
+                keep.append(s)
+    while keep and not keep[-1].strip():
+        keep.pop()
+    body = keep + ([""] if keep else []) + [BEGIN] + [f"{k}={v}" for k, v in desired.items()] + [END]
+    with open(path, "w") as f:
+        f.write("\n".join(body) + "\n")
+
+
+def version_key(path):
+    return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", os.path.basename(path))]
+
+
+# --- main --------------------------------------------------------------------
+
+def resolve_platform_dir(arg):
+    d = os.path.realpath(os.path.expanduser(arg))
+    if os.path.isfile(os.path.join(d, "platform.txt")):
+        return d
+    versions = [v for v in glob.glob(os.path.join(d, "*")) if os.path.isfile(os.path.join(v, "platform.txt"))]
+    if len(versions) == 1:  # allow pointing at hardware/<arch>
+        return versions[0]
+    die(f"no platform.txt in {d}" + (" (several versions inside; pick one)" if versions else ""))
+
+
+TRASH_WRAPPER = ('#!/bin/sh\n# Native stand-in for the x86-only macos-trash helper (arduino-native)\n'
+                 'exec /usr/bin/trash "$@"\n')
+
+
+def fix_ide(app):
+    """Replace the IDE's x86-only macos-trash helper with macOS's own /usr/bin/trash."""
+    helper = os.path.join(os.path.expanduser(app), "Contents", "Resources", "app", "lib", "backend", "macos-trash")
+    if not os.path.exists(helper):
+        die(f"no macos-trash in {app}")
+    if open(helper, "rb").read() == TRASH_WRAPPER.encode():
+        return False
+    if not os.path.exists("/usr/bin/trash"):
+        die("/usr/bin/trash needs macOS 15 or later")
+    # Breaks the bundle's code seal for this one resource file; the app still launches.
+    # Re-signing would strip the Electron entitlements, so it's deliberately left as is.
+    with open(helper, "w") as f:
+        f.write(TRASH_WRAPPER)
+    os.chmod(helper, 0o755)
+    return True
+
+
+def main(argv):
+    args = argv[1:]
+    if platform.machine() != "arm64":
+        die("this is for Apple Silicon Macs")
+    if args[:1] in (["-ide"], ["--ide"]):
+        print("set" if fix_ide(args[1] if len(args) > 1 else "/Applications/Arduino IDE.app") else "already set")
+        return
+    if args[:1] in (["-path"], ["--path"]):
+        args = args[1:]
+    if len(args) != 1 or args[0] in ("-h", "--help"):
+        print(__doc__.strip(), file=sys.stderr)
+        sys.exit(2)
+
+    pdir = resolve_platform_dir(args[0])
+    packages = os.path.realpath(os.path.join(pdir, "..", "..", "..", ".."))
+    arduino15 = os.path.dirname(packages)
+    packager = os.path.basename(os.path.realpath(os.path.join(pdir, "..", "..", "..")))
+
+    # tool name/version/packager the platform depends on
+    deps = {}
+    try:
+        inst = json.load(open(os.path.join(pdir, "installed.json")))
+        arch, ver = os.path.basename(os.path.dirname(pdir)), os.path.basename(pdir)
+        for p in inst.get("packages") or []:
+            for pl in p.get("platforms") or []:
+                if pl.get("architecture") == arch and pl.get("version") == ver:
+                    for t in pl.get("toolsDependencies") or []:
+                        deps[t["name"]] = (t["packager"], t["version"])
+    except (OSError, ValueError, KeyError):
+        note("no installed.json; tool versions come from the property names only")
+
+    text = ""
+    for f in ("platform.txt", "boards.txt"):
+        fp = os.path.join(pdir, f)
+        if os.path.exists(fp):
+            text += "".join(l for l in open(fp) if not l.lstrip().startswith("#"))
+    keys = set(re.findall(r"runtime\.tools\.([A-Za-z0-9_.+-]+?)\.path", text))
+    # declared tools nothing in platform.txt names (e.g. mklittlefs) are still used by plugins
+    keys |= {n for n in deps if n in IN_PLACE and not any(k == n or k.startswith(n + "-") for k in keys)}
+    keys = sorted(keys)
+
+    index = load_indexes(arduino15)
+    desired, changed, replaced_gcc = {}, False, False
+
+    for key in keys:
+        name, version = key, None
+        if key in deps:
+            version = deps[key][1]
+        else:
+            for n in sorted(deps, key=len, reverse=True):
+                if key.startswith(n + "-"):
+                    name, version = n, key[len(n) + 1:]
+                    break
+            else:
+                m = re.match(r"(.+?)-(\d.*)$", key)
+                if m:
+                    name, version = m.groups()
+        declared = name in deps
+        owner = deps[name][0] if declared else packager
+        tool_dir = os.path.join(packages, owner, "tools", name, version) if declared and version else None
+        if not tool_dir:
+            # undeclared tools resolve to whatever version is installed, from any packager
+            found = sorted((d for d in glob.glob(os.path.join(packages, "*", "tools", name, version or "*"))
+                            if os.path.isdir(d)), key=version_key)
+            if found:
+                tool_dir = found[-1]
+                owner = tool_dir.split(os.sep)[-4]
+            elif name not in SUBSTITUTES and not index.get((owner, name)):
+                continue  # not declared, not installed, nothing to offer: not this platform's concern
+        status = tool_status(tool_dir)
+        if status == "native":
+            continue
+
+        builds = index.get((owner, name), [])
+        exact = [u for v, u in builds if v == version]
+        if name in IN_PLACE and version:
+            tool_dir = tool_dir or os.path.join(packages, owner, "tools", name, version)
+            rebuild_in_place(tool_dir, name, version)
+            note(f"{key}: {status} -> rebuilt natively in {tool_dir}")
+            changed = True
+            continue
+        if exact:
+            # Arduino ships this exact version for arm64: install it where the IDE expects it
+            if os.path.isdir(tool_dir):
+                shutil.rmtree(tool_dir)
+            fetch_and_extract(exact[0], tool_dir)
+            note(f"{key}: installed native {name} {version}")
+            changed = True
+            continue
+        if name in SUBSTITUTES:
+            path = SUBSTITUTES[name](packages, version)
+            desired[f"runtime.tools.{key}.path"] = path
+            replaced_gcc |= name == "arm-none-eabi-gcc"
+            note(f"{key}: {status} -> {path}")
+            continue
+        if builds:
+            v, url = builds[0]
+            path = os.path.join(packages, owner, "tools", name, v)
+            if tool_status(path) != "native":
+                fetch_and_extract(url, path)
+                changed = True
+            desired[f"runtime.tools.{key}.path"] = path
+            note(f"{key}: {status} -> Arduino native {name} {v}")
+            continue
+        note(f"{key}: {status}, no native replacement known (left as is)")
+
+    # Upload/debug recipes resolve tool paths after platform.local.txt is applied, so a
+    # runtime.tools override alone doesn't reach them. Pin every platform.txt property
+    # that references a replaced tool to the literal native path as well.
+    replaced = {k[len("runtime.tools."):-len(".path")]: v for k, v in desired.items()}
+    for line in open(os.path.join(pdir, "platform.txt")):
+        if "=" not in line or line.lstrip().startswith("#"):
+            continue
+        k, v = line.split("=", 1)
+        v = v.rstrip("\n")
+        new = v
+        for key, path in replaced.items():
+            new = new.replace("{runtime.tools.%s.path}" % key, path)
+        if new != v:
+            desired[k.strip()] = new
+
+    if replaced_gcc:
+        base = read_props(os.path.join(pdir, "platform.txt")).get("compiler.c.extra_flags", "").strip()
+        if PERMISSIVE not in base.split():
+            desired["compiler.c.extra_flags"] = f"{base} {PERMISSIVE}".strip()
+
+    local = os.path.join(pdir, "platform.local.txt")
+    if read_managed(local) != desired:
+        write_local(local, desired)
+        changed = True
+
+    print("set" if changed else "already set")
+
+
+if __name__ == "__main__":
+    main(sys.argv)
