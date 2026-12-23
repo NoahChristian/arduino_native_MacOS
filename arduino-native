@@ -203,11 +203,19 @@ def sub_arm_gcc(tools_root, version=None):
     return dest
 
 
-def sub_avr_gcc(tools_root, version=None):
+# Homebrew avr-gcc versions to try, in order. @9 (avr-libc 2.1.0) is the one verified
+# against the avr core; @12 (avr-libc 2.2.1) adds the AVR-0/1 parts such as the
+# ATmega4809, and is only installed for a platform that @9 can't fully cover.
+AVR_GCC_FORMULAS = ["avr-gcc@9", "avr-gcc@12"]
+
+
+def sub_avr_gcc(tools_root, version=None, formula=AVR_GCC_FORMULAS[0]):
     # Homebrew splits gcc and binutils; Arduino recipes want both in one {path}/bin
-    gcc = brew_prefix("avr-gcc@9", "osx-cross/avr/avr-gcc@9")
+    gcc = brew_prefix(formula, f"osx-cross/avr/{formula}")
     binutils = brew_prefix("avr-binutils", "osx-cross/avr/avr-binutils")
-    dest = os.path.join(native_root(tools_root), "avr-gcc")
+    # the first formula keeps the original folder name, so existing overrides stay valid
+    dest = os.path.join(native_root(tools_root),
+                        "avr-gcc" if formula == AVR_GCC_FORMULAS[0] else formula)
     os.makedirs(os.path.join(dest, "bin"), exist_ok=True)
     for src in (binutils, gcc):  # gcc last so it wins on any overlap
         for f in os.listdir(os.path.join(src, "bin")):
@@ -266,7 +274,7 @@ def sub_imgtool(tools_root, version=None):
     if not os.path.exists(wrapper):
         note("installing imgtool into a venv")
         subprocess.run(["/usr/bin/python3", "-m", "venv", os.path.join(dest, "venv")], check=True)
-        subprocess.run([os.path.join(dest, "venv", "bin", "pip"), "install", "-q", "imgtool"], check=True, stdout=sys.stderr)
+        subprocess.run([os.path.join(dest, "venv", "bin", "pip"), "install", "-q", "--disable-pip-version-check", "imgtool"], check=True, stdout=sys.stderr)
         with open(wrapper, "w") as f:
             # Arduino's fork answers `imgtool exit` (a postbuild presence check); upstream doesn't
             f.write('#!/bin/sh\n[ "$1" = exit ] && exit 0\nexec "$(dirname "$0")/venv/bin/imgtool" "$@"\n')
@@ -383,7 +391,7 @@ def build_esptool(dest, version, old):
     ver = version if version and re.match(r"^\d+(\.\d+)*$", version) else None
     note(f"installing esptool {ver or ''} into a venv")
     subprocess.run(["/usr/bin/python3", "-m", "venv", os.path.join(dest, "venv")], check=True)
-    subprocess.run([os.path.join(dest, "venv", "bin", "pip"), "install", "-q",
+    subprocess.run([os.path.join(dest, "venv", "bin", "pip"), "install", "-q", "--disable-pip-version-check",
                     f"esptool=={ver}" if ver else "esptool"], check=True, stdout=sys.stderr)
     wrapper = os.path.join(dest, "esptool")
     with open(wrapper, "w") as f:
@@ -636,20 +644,31 @@ def run_platform(pdir):
             changed = True
             continue
         if name in SUBSTITUTES:
-            path = SUBSTITUTES[name](packages, version)
+            if name == "avr-gcc":
+                # first formula that builds for every board; else the one that misses fewest
+                best = None
+                for formula in AVR_GCC_FORMULAS:
+                    cand = sub_avr_gcc(packages, version, formula)
+                    bad, total = avr_board_support(pdir, cand)
+                    if best is None or len(bad) < len(best[1]):
+                        best = (cand, bad, total, formula)
+                    if not bad:
+                        break
+                path, bad, total, formula = best
+            else:
+                path = SUBSTITUTES[name](packages, version)
             if path is None:  # jlink without --accept-jlink-license
                 note(f"{key}: {status}, left as is. J-Link is proprietary; rerun with "
                      f"--accept-jlink-license to download it and accept SEGGER's terms of use")
                 continue
             if name == "avr-gcc":
-                bad, total = avr_board_support(pdir, path)
                 if bad and len(bad) == total:
-                    note(f"{key}: {status}, left as is. The native avr-gcc (Homebrew, avr-libc 2.1.0) "
-                         f"has no support for {', '.join(sorted(set(bad.values())))}, which every board "
+                    note(f"{key}: {status}, left as is. No native avr-gcc tried ({', '.join(AVR_GCC_FORMULAS)}) "
+                         f"has support for {', '.join(sorted(set(bad.values())))}, which every board "
                          f"here uses, so this platform still needs Rosetta for now")
                     continue
                 if bad:
-                    note(f"{key}: these boards won't compile with the native avr-gcc (no avr-libc "
+                    note(f"{key}: these boards won't compile with {formula} (no avr-libc "
                          f"support for their MCU): " + ", ".join(f"{b} ({m})" for b, m in sorted(bad.items())))
             desired[f"runtime.tools.{key}.path"] = path
             replaced_gcc |= name == "arm-none-eabi-gcc"
@@ -669,15 +688,42 @@ def run_platform(pdir):
     # Upload/debug recipes resolve tool paths after platform.local.txt is applied, so a
     # runtime.tools override alone doesn't reach them. Pin every platform.txt property
     # that references a replaced tool to the literal native path as well.
+    # The same goes for compiles whenever the x86 tool is still installed: arduino-cli
+    # applies the installed tool's path over platform.local.txt.
     replaced = {k[len("runtime.tools."):-len(".path")]: v for k, v in desired.items()}
+
+    def pin(value):
+        for key, path in replaced.items():
+            value = value.replace("{runtime.tools.%s.path}" % key, path)
+        return value
+
+    # Some cores reach the tool through a board property instead (renesas and mbed:
+    # compiler.path={build.compiler_path}, with <board>.build.compiler_path naming the
+    # tool in boards.txt). platform.local.txt can't override board properties, but it can
+    # pin the platform.txt line that refers to one, provided every board that sets the
+    # property sets it to the same pinned value.
+    board_vals = {}
+    bpath = os.path.join(pdir, "boards.txt")
+    if replaced and os.path.exists(bpath):
+        for line in open(bpath):
+            if "=" not in line or line.lstrip().startswith("#"):
+                continue
+            k, v = line.split("=", 1)
+            m = re.match(r"[^.]+\.(?:menu\.[^.]+\.[^.]+\.)?(.+)", k.strip())
+            if m:
+                board_vals.setdefault(m.group(1), set()).add(pin(v.rstrip("\n")))
+    board_pins = {prop: next(iter(vals)) for prop, vals in board_vals.items()
+                  if len(vals) == 1 and "{runtime.tools." not in next(iter(vals))
+                  and any(p in next(iter(vals)) for p in replaced.values())}
+
     for line in open(os.path.join(pdir, "platform.txt")):
         if "=" not in line or line.lstrip().startswith("#"):
             continue
         k, v = line.split("=", 1)
         v = v.rstrip("\n")
-        new = v
-        for key, path in replaced.items():
-            new = new.replace("{runtime.tools.%s.path}" % key, path)
+        new = pin(v)
+        for prop, val in board_pins.items():
+            new = new.replace("{%s}" % prop, val)
         if new != v:
             desired[k.strip()] = new
 
