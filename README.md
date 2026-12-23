@@ -1,13 +1,76 @@
 # Native Apple Silicon Arduino toolchain without using/needing Rosetta
 
-Set up 2026-11-25. Rosetta is **not installed** on this Mac, so any Intel-only
-tool fails with `bad CPU type in executable`. If a build succeeds, everything
-it ran was native arm64.
+`arduino-native` makes installed Arduino cores compile and upload on an Apple
+Silicon Mac **without Rosetta**. Many cores still ship Intel-only compilers and
+upload tools (avr-gcc, avrdude, arm-none-eabi-gcc, openocd, esptool and
+others; see [arduino-ide#2337](https://github.com/arduino/arduino-ide/issues/2337)
+for Arduino's own progress). The script finds every tool a core uses that isn't
+native arm64 and points the core at a native one instead.
+
+**Who it's for:** anyone who can't or won't install Rosetta, or who wants to be
+ready for Apple removing it. If Rosetta is installed and you're happy with it,
+you don't need this. Make sure you have the *Apple Silicon* build of Arduino
+IDE 2.x (there are separate Intel and Apple Silicon downloads), since the IDE
+itself has been native for a while.
+
+**Tested:** a sketch compiles for every board in [Verified builds](#verified-builds).
+Only the Portenta C33 has been uploaded to real hardware. The other upload
+tools have been run but not used against a board. Reports for other boards are
+welcome.
+
+### Prerequisites
+
+- An Apple Silicon Mac, macOS 15 or later for `-ide` (earlier works for the rest)
+- [Homebrew](https://brew.sh) in `/opt/homebrew`
+- Xcode Command Line Tools (`xcode-select --install`), for `git`, `make`,
+  `clang` and `/usr/bin/python3`
+- The cores you want installed already, through the IDE's Boards Manager or
+  `arduino-cli core install`
+
+The script installs whatever Homebrew packages it needs (`avr-gcc@9`, `avrdude`,
+`open-ocd`, `go`, `cmake`, `picotool`) on first use.
+
+### Quick start
+
+```sh
+git clone https://github.com/NoahChristian/arduino_native_MacOS.git ~/arduino-native
+~/arduino-native/arduino-native -all     # every installed core
+~/arduino-native/arduino-native -ide     # the IDE's one Intel helper
+```
+
+Rerun both after installing or updating a core or the IDE.
+
+### Known limits
+
+- **Nano Every, Uno WiFi Rev2 and other ATmega4809 boards (megaavr core) are not
+  covered.** The only native avr-gcc available, Homebrew's, carries stock
+  avr-libc 2.1.0, which has no support for that chip. (PJRC's experimental
+  Apple Silicon build of Arduino's avr-gcc 7.3 doesn't have it either.) The
+  script detects this from `boards.txt` and leaves those boards' compiler alone
+  rather than wiring in one that fails mid-compile. The same check names any
+  other board whose MCU avr-libc lacks.
+- **SEGGER J-Link is only downloaded with `--accept-jlink-license`.** Downloading
+  it accepts SEGGER's terms of use for you, so it's off by default. Without the
+  flag, platforms that list J-Link (the Zephyr core) get everything else, and
+  the J-Link programmer option stays as installed.
+- Boards that nothing here has tested may need a tool the script doesn't know.
+  It then says `no native replacement known (left as is)`.
+
+### Undo
+
+- **Overrides:** delete the block between the `# >>> arduino-native` and
+  `# <<< arduino-native <<<` lines in the platform's `platform.local.txt` (or
+  the whole file if the script created it).
+- **Tools rebuilt or reinstalled in place** (esptool, mklittlefs, mkspiffs,
+  and arm64 builds Arduino publishes): remove and reinstall the core from the
+  Boards Manager, or with `arduino-cli core uninstall` then `core install`.
+- **Native substitutes:** delete `~/Library/Arduino15/native-tools/`.
+- **IDE helper:** reinstall or update Arduino IDE, which restores `macos-trash`.
 
 ## The script: `arduino-native`
 
-Location: `~/arduino-native/arduino-native`, in this repo, which is on
-`PATH` through a line in `~/.zshrc`:
+On this Mac the checkout lives at `~/arduino-native` and is on `PATH` through a
+line in `~/.zshrc`:
 
 ```sh
 export PATH="$HOME/arduino-native:$PATH"
@@ -29,8 +92,13 @@ the old `PATH`: `source ~/.zshrc` or `. $PROFILE` first, or open a new one.
 
 These notes are this repo's `README.md` (they used to live at
 `~/ArduinoSketches/arduino-native-toolchain.md`). The repo is
-`NoahChristian/arduino_native_MacOS` on GitHub, private. The local checkout
+`NoahChristian/arduino_native_MacOS` on GitHub, public. The local checkout
 directory keeps its own name, which is what the `PATH` line above points at.
+This setup was first done on 2026-11-25 on a Mac without Rosetta installed, so
+any Intel-only tool failed with `bad CPU type in executable`: if a build
+succeeds there, everything it ran was native arm64.
+
+One platform at a time:
 
 ```sh
 arduino-native -path ~/Library/Arduino15/packages/arduino/hardware/renesas_uno/1.6.0
@@ -56,23 +124,16 @@ arduino-native -ide
 To set up every installed platform:
 
 ```sh
-cd ~/Library/Arduino15/packages
-for p in */hardware/*/*/; do printf "%-45s %s\n" "$p" "$(arduino-native -path $p 2>/dev/null)"; done
+arduino-native -all
 ```
 
-In PowerShell:
-
-```powershell
-Set-Location "$HOME/Library/Arduino15/packages"
-Get-ChildItem -Path */hardware/*/* -Directory | ForEach-Object {
-  "{0,-45} {1}" -f (Resolve-Path -Relative $_.FullName), (arduino-native -path $_.FullName 2>$null)
-}
-```
-
-Both forms discard stderr, which is where the notes go, so the sweep prints one
-status per platform and nothing about what it did. **Drop the `2>/dev/null` or
-`2>$null` when you want to see the work**, including which pinned ref each
-source build used.
+It prints one status line per platform (`set`, `already set` or `failed`) on
+stdout, and the notes for each platform under a `--- <platform>` line on
+stderr. A failure in one platform doesn't stop the others, and makes the exit
+status 1. Add `2>/dev/null` (`2>$null` in PowerShell) for the status lines
+only. `-all` takes an optional Arduino15 folder if yours isn't
+`~/Library/Arduino15`. Put `--accept-jlink-license` before `-all` or `-path` to
+allow the J-Link download.
 
 ### How it decides
 
@@ -93,7 +154,13 @@ option available:
    - `rp2040tools` → `rp2040load` built from source (`arduino/rp2040tools`),
      Homebrew `picotool`, `pioasm` built from pico-sdk, and `elf2uf2` as a
      wrapper around `picotool uf2 convert`
-   - `jlink` → SEGGER J-Link (universal pkg), unpacked without sudo
+   - `jlink` → SEGGER J-Link (universal pkg), unpacked without sudo, only
+     with `--accept-jlink-license`
+
+   Before using Homebrew's avr-gcc, the script checks each board's
+   `build.mcu` (each CPU-menu variant, where a board has a menu) against the
+   MCUs avr-libc's `avr/io.h` names. If no board in the platform is covered,
+   the compiler is left alone; if some aren't, they're listed in a note.
 3. **Any arm64 version Arduino publishes.** This covers `dfu-util`
    0.11.0-arduino6 and `bossac` (currently 1.9.1-arduino7; the script follows
    the newest arm64 build in the package index), which take the stock upload
@@ -129,7 +196,7 @@ Bump a pin deliberately, and rerun the verified builds after you do.
 
 **Exercised 2026-11-28**, because a check nobody has watched run is not a check.
 `native-tools/rp2040tools` and `native-tools/arduinoOTA` were deleted and the
-all-platforms sweep above was run with stderr left alone, which forced all three
+all-platforms sweep was run with stderr left alone, which forced all three
 pinned source builds. To repeat it:
 
 ```sh
@@ -140,7 +207,8 @@ rm -rf ~/Library/Arduino15/native-tools/rp2040tools ~/Library/Arduino15/native-t
 Remove-Item -Recurse -Force "$HOME/Library/Arduino15/native-tools/rp2040tools", "$HOME/Library/Arduino15/native-tools/arduinoOTA"
 ```
 
-Then the sweep, which prints:
+Then `arduino-native -all` (at the time, a shell loop over every platform,
+which `-all` replaces), which prints:
 
 ```
 arduino-native: building arduino/arduinoOTA c0c25dc4496f3267c809a8345867428e158b91a5
@@ -244,8 +312,9 @@ installed tool versions.
   they're generated another way.
 - **Zephyr sketch ELFs aren't full firmware.** They're loadable modules, so the
   Zephyr upload flow runs `rp2040load -n` and skips the ELF→UF2 conversion.
-- **J-Link licensing.** Downloading J-Link accepts SEGGER's terms of use
-  (accepted 2026-11-27). The script reads the version, URL and SHA-256 from
+- **J-Link licensing.** Downloading J-Link accepts SEGGER's terms of use, so
+  the script only does it with `--accept-jlink-license` (on this Mac, accepted
+  2026-11-27; an existing native download is reused without the flag). It reads the version, URL and SHA-256 from
   Homebrew's `segger-jlink` cask, checks the checksum, and unpacks the pkg
   into `native-tools/jlink` instead of running SEGGER's sudo installer.
 
@@ -356,7 +425,7 @@ Checked against each project's own license file on 2026-11-28:
 | `espressif/esptool` | GPL-2.0 |
 | `imgtool` (MCUboot) | Apache-2.0 |
 | Arm GNU Toolchain, Homebrew `avr-gcc`, `avr-binutils`, `avrdude`, `open-ocd` | GPL family, per component; the GCC runtime library carries its own exception |
-| SEGGER J-Link | **proprietary** - SEGGER's terms of use, which the download accepts on your behalf |
+| SEGGER J-Link | **proprietary** - SEGGER's terms of use, which the download accepts on your behalf, only with `--accept-jlink-license` |
 
 Two consequences worth stating plainly rather than leaving to be discovered:
 
@@ -365,7 +434,6 @@ Two consequences worth stating plainly rather than leaving to be discovered:
   exception exists for. Redistributing the toolchain binaries is the act that
   carries obligations, and this script does not redistribute anything - it
   fetches from each project's own servers.
-- **J-Link is the one that is not open at all.** `-path` on a platform that
-  names `jlink` will download it and thereby accept SEGGER's terms. If that is
-  not acceptable, do not run the script against a platform that uses J-Link;
-  nothing else here touches it.
+- **J-Link is the one that is not open at all.** The script downloads it, and
+  thereby accepts SEGGER's terms, only when run with `--accept-jlink-license`.
+  Without the flag it leaves J-Link as installed and says so.

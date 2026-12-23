@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Point an Arduino platform at native Apple Silicon tools (no Rosetta).
 
-usage: arduino-native -path <platform dir>
+usage: arduino-native [--accept-jlink-license] -path <platform dir>
        e.g. arduino-native -path ~/Library/Arduino15/packages/arduino/hardware/renesas_uno/1.6.0
+       arduino-native [--accept-jlink-license] -all [<Arduino15 dir>]   (every installed platform)
        arduino-native -ide [<Arduino IDE.app>]   (rerun after IDE updates)
+
+--accept-jlink-license  allow downloading SEGGER J-Link, which accepts SEGGER's terms of
+                        use on your behalf. Without it, J-Link is left as installed.
 
 For every tool the platform references, checks whether the installed binary is
 native arm64. Missing or x86-only tools are replaced, in order of preference, by:
@@ -13,7 +17,8 @@ native arm64. Missing or x86-only tools are replaced, in order of preference, by
   3. any arm64 version of that tool from the package index
 Overrides go in a managed block of the platform's platform.local.txt.
 
-Prints "set" if anything changed, "already set" otherwise. Notes go to stderr.
+Prints "set" if anything changed, "already set" otherwise (-all prints one line per
+platform). Notes go to stderr.
 """
 import glob
 import hashlib
@@ -49,6 +54,9 @@ BEGIN = "# >>> arduino-native (managed, do not edit) >>>"
 END = "# <<< arduino-native <<<"
 # GCC 14+ turns legacy-C diagnostics (e.g. tinyusb's return-mismatch) into errors
 PERMISSIVE = "-fpermissive"
+# Set by --accept-jlink-license. Downloading J-Link accepts SEGGER's terms of use, which
+# only the person running the script can agree to, so it is off unless they ask for it.
+ACCEPT_JLINK = False
 
 
 def note(msg):
@@ -208,6 +216,37 @@ def sub_avr_gcc(tools_root, version=None):
                 os.remove(link)
             os.symlink(os.path.join(src, "bin", f), link)
     return dest
+
+
+def avr_board_support(pdir, gcc_dir):
+    """({board: mcu} the substitute avr-gcc can't build for, number of boards with an MCU).
+
+    Homebrew's avr-gcc@9 carries stock avr-libc 2.1.0, which has no headers or startup
+    files for the AVR-0/1 parts (ATmega4809 in the Nano Every and Uno WiFi Rev2, for
+    example). Its gcc accepts -mmcu=atmega4809, so the failure would only show up as
+    "device type not defined" in the middle of a compile. avr/io.h names every MCU
+    avr-libc supports as __AVR_<mcu>__, so that is checked up front instead.
+    """
+    base, variants = {}, {}
+    bpath = os.path.join(pdir, "boards.txt")
+    if os.path.exists(bpath):
+        for line in open(bpath):
+            m = re.match(r"\s*([^.#\s]+)\.(?:menu\.\w+\.([\w-]+)\.)?build\.mcu\s*=\s*(\S+)", line)
+            if m and m.group(2):
+                variants[f"{m.group(1)}:{m.group(2)}"] = m.group(3)
+            elif m:
+                base[m.group(1)] = m.group(3)
+    # a CPU menu overrides the board's own build.mcu, which may then be a placeholder
+    # (avr's atmegang.build.mcu=atmegang), so judge each menu variant instead
+    boards = {b: m for b, m in base.items() if not any(v.startswith(b + ":") for v in variants)}
+    boards.update(variants)
+    # the merged bin/ holds symlinks; follow avr-gcc back to its own prefix
+    prefix = os.path.dirname(os.path.dirname(os.path.realpath(os.path.join(gcc_dir, "bin", "avr-gcc"))))
+    try:
+        io_h = open(os.path.join(prefix, "avr", "include", "avr", "io.h")).read().lower()
+    except OSError:
+        return {}, len(boards)  # can't tell; don't block the substitution on it
+    return {b: m for b, m in boards.items() if f"__avr_{m.lower()}__" not in io_h}, len(boards)
 
 
 def sub_avrdude(tools_root, version=None):
@@ -376,11 +415,13 @@ def rebuild_in_place(tool_dir, name, version):
 
 
 def sub_jlink(tools_root, version=None):
-    # SEGGER's macOS pkg is universal. Downloading it accepts SEGGER's terms of use (the
-    # user accepted them 2026-11-27); unpacking it here avoids the sudo pkg installer.
+    # SEGGER's macOS pkg is universal. Downloading it accepts SEGGER's terms of use, so it
+    # only happens with --accept-jlink-license; unpacking it here avoids the sudo pkg installer.
     dest = os.path.join(native_root(tools_root), "jlink")
     if tool_status(dest) == "native":
-        return dest
+        return dest  # already downloaded, and so already accepted, on an earlier run
+    if not ACCEPT_JLINK:
+        return None
     brew = shutil.which("brew") or "/opt/homebrew/bin/brew"
     cask = json.loads(subprocess.run([brew, "info", "--cask", "--json=v2", "segger-jlink"],
                                      capture_output=True, text=True, check=True).stdout)["casks"][0]
@@ -516,20 +557,8 @@ def fix_ide(app):
     return True
 
 
-def main(argv):
-    args = argv[1:]
-    if platform.machine() != "arm64":
-        die("this is for Apple Silicon Macs")
-    if args[:1] in (["-ide"], ["--ide"]):
-        print("set" if fix_ide(args[1] if len(args) > 1 else "/Applications/Arduino IDE.app") else "already set")
-        return
-    if args[:1] in (["-path"], ["--path"]):
-        args = args[1:]
-    if len(args) != 1 or args[0] in ("-h", "--help"):
-        print(__doc__.strip(), file=sys.stderr)
-        sys.exit(2)
-
-    pdir = resolve_platform_dir(args[0])
+def run_platform(pdir):
+    """Set up one platform directory. Returns True if anything changed."""
     packages = os.path.realpath(os.path.join(pdir, "..", "..", "..", ".."))
     arduino15 = os.path.dirname(packages)
     packager = os.path.basename(os.path.realpath(os.path.join(pdir, "..", "..", "..")))
@@ -608,6 +637,20 @@ def main(argv):
             continue
         if name in SUBSTITUTES:
             path = SUBSTITUTES[name](packages, version)
+            if path is None:  # jlink without --accept-jlink-license
+                note(f"{key}: {status}, left as is. J-Link is proprietary; rerun with "
+                     f"--accept-jlink-license to download it and accept SEGGER's terms of use")
+                continue
+            if name == "avr-gcc":
+                bad, total = avr_board_support(pdir, path)
+                if bad and len(bad) == total:
+                    note(f"{key}: {status}, left as is. The native avr-gcc (Homebrew, avr-libc 2.1.0) "
+                         f"has no support for {', '.join(sorted(set(bad.values())))}, which every board "
+                         f"here uses, so this platform still needs Rosetta for now")
+                    continue
+                if bad:
+                    note(f"{key}: these boards won't compile with the native avr-gcc (no avr-libc "
+                         f"support for their MCU): " + ", ".join(f"{b} ({m})" for b, m in sorted(bad.items())))
             desired[f"runtime.tools.{key}.path"] = path
             replaced_gcc |= name == "arm-none-eabi-gcc"
             note(f"{key}: {status} -> {path}")
@@ -647,8 +690,54 @@ def main(argv):
     if read_managed(local) != desired:
         write_local(local, desired)
         changed = True
+    return changed
 
-    print("set" if changed else "already set")
+
+def run_all(arduino15):
+    """Set up every installed platform, one status line each."""
+    packages = os.path.join(os.path.realpath(os.path.expanduser(arduino15)), "packages")
+    pdirs = sorted({os.path.dirname(f) for f in glob.glob(os.path.join(packages, "*", "hardware", "*", "*", "platform.txt"))})
+    if not pdirs:
+        die(f"no installed platforms under {packages}")
+    failed = False
+    for pdir in pdirs:
+        rel = os.path.relpath(pdir, packages)
+        note(f"--- {rel}")
+        try:
+            status = "set" if run_platform(pdir) else "already set"
+        except SystemExit:
+            status, failed = "failed (see notes above)", True
+        except Exception as e:  # keep going; one broken platform shouldn't stop the sweep
+            note(f"{rel}: {type(e).__name__}: {e}")
+            status, failed = "failed (see notes above)", True
+        print(f"{rel:<45} {status}", flush=True)
+    if failed:
+        sys.exit(1)
+
+
+def main(argv):
+    global ACCEPT_JLINK
+    args = argv[1:]
+    if "--accept-jlink-license" in args:
+        ACCEPT_JLINK = True
+        args = [a for a in args if a != "--accept-jlink-license"]
+    if platform.machine() != "arm64":
+        die("this is for Apple Silicon Macs")
+    if args[:1] in (["-ide"], ["--ide"]):
+        print("set" if fix_ide(args[1] if len(args) > 1 else "/Applications/Arduino IDE.app") else "already set")
+        return
+    if args[:1] in (["-all"], ["--all"]):
+        if len(args) > 2:
+            die("-all takes at most one argument, the Arduino15 folder")
+        run_all(args[1] if len(args) > 1 else "~/Library/Arduino15")
+        return
+    if args[:1] in (["-path"], ["--path"]):
+        args = args[1:]
+    if len(args) != 1 or args[0] in ("-h", "--help"):
+        print(__doc__.strip(), file=sys.stderr)
+        sys.exit(2)
+
+    print("set" if run_platform(resolve_platform_dir(args[0])) else "already set")
 
 
 if __name__ == "__main__":
