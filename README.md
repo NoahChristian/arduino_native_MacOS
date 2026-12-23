@@ -28,7 +28,8 @@ welcome.
   `arduino-cli core install`
 
 The script installs whatever Homebrew packages it needs (`avr-gcc@9`, `avrdude`,
-`open-ocd`, `go`, `cmake`, `picotool`) on first use.
+`open-ocd`, `go`, `cmake`, `picotool`, and `avr-gcc@12` only for the megaavr
+core) on first use.
 
 ### Quick start
 
@@ -42,13 +43,14 @@ Rerun both after installing or updating a core or the IDE.
 
 ### Known limits
 
-- **Nano Every, Uno WiFi Rev2 and other ATmega4809 boards (megaavr core) are not
-  covered.** The only native avr-gcc available, Homebrew's, carries stock
-  avr-libc 2.1.0, which has no support for that chip. (PJRC's experimental
-  Apple Silicon build of Arduino's avr-gcc 7.3 doesn't have it either.) The
-  script detects this from `boards.txt` and leaves those boards' compiler alone
-  rather than wiring in one that fails mid-compile. The same check names any
-  other board whose MCU avr-libc lacks.
+- **Nano Every and Uno WiFi Rev2 (megaavr core, ATmega4809) use a newer
+  compiler, and have only been compile-tested.** Homebrew's `avr-gcc@9` carries
+  avr-libc 2.1.0, which has no ATmega4809 support, so for that core the script
+  installs `avr-gcc@12` (avr-libc 2.2.1, about 530 MB) and uses it there only.
+  Blink compiles for both boards, and Homebrew's avrdude 8.3 accepts their
+  `jtag2updi` programmer. Nothing has been uploaded to either board. Any board
+  whose MCU neither compiler supports is named in a note, and a core where no
+  board is covered keeps its compiler.
 - **SEGGER J-Link is only downloaded with `--accept-jlink-license`.** Downloading
   it accepts SEGGER's terms of use for you, so it's off by default. Without the
   flag, platforms that list J-Link (the Zephyr core) get everything else, and
@@ -146,7 +148,8 @@ option available:
    installed where Arduino expects it, so no override is needed.
 2. **A known native substitute:**
    - `arm-none-eabi-gcc` → Arm GNU Toolchain 15.3.rel2
-   - `avr-gcc` → Homebrew `avr-gcc@9` + `avr-binutils`, merged into one `bin/`
+   - `avr-gcc` → Homebrew `avr-gcc@9` + `avr-binutils`, merged into one `bin/`;
+     `avr-gcc@12` instead for a core `@9` can't fully cover (megaavr)
    - `avrdude` → Homebrew `avrdude`
    - `openocd` → Homebrew `open-ocd`
    - `imgtool` → `imgtool` from pip, in a venv
@@ -159,8 +162,10 @@ option available:
 
    Before using Homebrew's avr-gcc, the script checks each board's
    `build.mcu` (each CPU-menu variant, where a board has a menu) against the
-   MCUs avr-libc's `avr/io.h` names. If no board in the platform is covered,
-   the compiler is left alone; if some aren't, they're listed in a note.
+   MCUs avr-libc's `avr/io.h` names. It uses `@9` if that covers every board,
+   and otherwise tries `@12` (installing it only then), keeping whichever
+   covers more. If no board in the platform is covered, the compiler is left
+   alone; if some aren't, they're listed in a note.
 3. **Any arm64 version Arduino publishes.** This covers `dfu-util`
    0.11.0-arduino6 and `bossac` (currently 1.9.1-arduino7; the script follows
    the newest arm64 build in the package index), which take the stock upload
@@ -193,6 +198,16 @@ rather than trusted for having arrived over TLS:
   Arduino installed rather than anything this repo chooses.
 
 Bump a pin deliberately, and rerun the verified builds after you do.
+
+**Fresh-install test, 2026-12-23.** avr 1.8.8, renesas_uno 1.6.0 and
+mbed_giga 4.6.0 were installed with arduino-cli into an empty data folder, so
+all nine of their tools were the stock Intel builds. Then the script ran from
+a fresh clone of this repo, with `-all` pointed at that folder. It replaced every
+tool in about a minute: the Arm toolchain download and Arduino's arm64 bossac
+and dfu-util passed their checksums, and arduinoOTA, rp2040tools and pioasm
+built from their pins. Blink then compiled for uno, mega, minima, unor4wifi
+and giga with no Rosetta, and the expanded upload properties pointed at native
+tools. The test found the board-property bug above, which is fixed.
 
 **Exercised 2026-11-28**, because a check nobody has watched run is not a check.
 `native-tools/rp2040tools` and `native-tools/arduinoOTA` were deleted and the
@@ -282,12 +297,21 @@ installed tool versions.
   build, which the script overrides to arm64.
 - **Venvs can't move.** pip writes absolute paths into script shebangs, so the
   in-place esptool wrapper runs `venv/bin/python3 -m esptool`.
-- **Uploads need more than the tool-path override.** For compiles, arduino-cli
-  honors `runtime.tools.<tool>.path` from `platform.local.txt`. For uploads
-  and debugging it applies the installed tools' paths *after*
-  `platform.local.txt`, so the Intel `dfu-util` still ran. The script therefore
-  also writes every `platform.txt` line that names a replaced tool (such as
-  `tools.dfu-util.path`), with the native path filled in.
+- **The tool-path override alone isn't enough.** Whenever the Intel tool is
+  still installed, arduino-cli (1.6.0, at least) applies the installed tool's
+  path *after* `platform.local.txt`, for compiles as well as uploads and
+  debugging. So the script also writes every `platform.txt` line that names a
+  replaced tool (such as `tools.dfu-util.path`) with the native path filled in.
+  This was first noticed with uploads only, because the Intel compiler folders
+  on the original Mac had already been deleted. A fresh-install test on
+  2026-12-23 showed R4 and GIGA compiles still running the Intel
+  `arm-none-eabi-g++`.
+- **Some cores reach the compiler through a board property.** renesas and mbed
+  use `compiler.path={build.compiler_path}`, with each board's
+  `build.compiler_path` in `boards.txt`. `platform.local.txt` can't override
+  board properties, so when every board sets such a property to the same
+  replaced tool, the script pins the `platform.txt` line that refers to it
+  (here `compiler.path`) to the native path.
 - **GCC 15 and old cores.** GCC 14 and later treat some old C patterns as
   errors, for example tinyusb's `return` with a value in a `void` function
   (`dcd_rusb2.c:289`). Wherever the compiler is replaced, the script adds
@@ -351,6 +375,7 @@ A test sketch compiled for all of these, with no Rosetta:
 | mbed_nicla 4.6.0 | nicla_sense, nicla_vision, nicla_voice |
 | zephyr_main 1.1.0 | giga, portentac33, nano33ble, nicla_sense, nano_connect |
 | esp32 (Arduino 2.0.18, Espressif 3.3.12) | nano_nora, esp32, esp32s3 |
+| megaavr 1.8.8 (with `avr-gcc@12`) | nona4809, uno2018 (fresh-install test only, not on this Mac's main install) |
 
 Only the Portenta C33 has been uploaded to real hardware. It ran `nicla_env`
 and read the Nicla Sense Env over the ESLOV connector.
@@ -361,6 +386,7 @@ and read the Nicla Sense Env over the ESLOV connector.
 |---|---|---|
 | `arm-gnu-15.3.rel2` | Arm GNU Toolchain (gcc, gdb) | renesas, mbed, zephyr |
 | `avr-gcc` | symlinks to Homebrew `avr-gcc@9` + `avr-binutils` | avr |
+| `avr-gcc@12` | the same, from `avr-gcc@12`, created only when needed | megaavr |
 | `imgtool` | venv + wrapper (answers `imgtool exit`) | mbed giga/opta/portenta, zephyr |
 | `arduinoOTA` | built from source | avr network upload |
 | `rp2040tools` | `rp2040load`, `picotool`, `elf2uf2`, `pioasm` | RP2040 boards |
