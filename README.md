@@ -71,11 +71,11 @@ Rerun both after installing or updating a core or the IDE.
 
 ## The script: `arduino-native`
 
-On this Mac the checkout lives at `~/arduino-native` and is on `PATH` through a
-line in `~/.zshrc`:
+On this Mac the checkout lives at `~/source/repos/arduino-native` and is on
+`PATH` through a line in `~/.zshrc`:
 
 ```sh
-export PATH="$HOME/arduino-native:$PATH"
+export PATH="$HOME/source/repos/arduino-native:$PATH"
 ```
 
 **That line covers zsh only.** PowerShell does not read `~/.zshrc`, and unlike
@@ -85,7 +85,7 @@ command is not found at all - from inside the checkout it reports that
 the equivalent to the PowerShell profile (`$PROFILE`):
 
 ```powershell
-$env:PATH = "$HOME/arduino-native:" + $env:PATH
+$env:PATH = "$HOME/source/repos/arduino-native:" + $env:PATH
 ```
 
 Until that is in place, run it as `./arduino-native` from the checkout. Note
